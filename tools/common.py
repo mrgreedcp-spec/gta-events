@@ -68,18 +68,51 @@ def make_event(**kw):
 
 # ---------- 时间 ----------
 
+def toronto_time(value):
+    """有偏移的时间转换为多伦多时间；无偏移的来源时间按多伦多本地时间解释。"""
+    return value.replace(tzinfo=TZ) if value.tzinfo is None else value.astimezone(TZ)
+
+
+def expiry_at(event):
+    """返回场次从站点下架的时刻，而不是推测活动的结束时间。
+
+    已知结束时刻：到该时刻下架。日期型结束日包含当天，次日多伦多午夜下架。
+    缺结束时刻：保留到开始日期的次日多伦多午夜；不虚构时长或 schema endDate。
+    午夜按日历计算，不能加固定 24 小时，因为夏令时切换日有 23/25 小时。
+    """
+    start, end = event["start"], event.get("end")
+    if isinstance(start, dt.datetime):
+        start = toronto_time(start)
+        if isinstance(end, dt.datetime):
+            end = toronto_time(end)
+            # 比较真实时刻，避开同一 ZoneInfo 在回拨重复小时里按墙上时间比较的问题。
+            if end.timestamp() > start.timestamp():
+                return end
+        last = start.date()
+    else:
+        last = end if isinstance(end, dt.date) and not isinstance(end, dt.datetime) and end >= start else start
+    return dt.datetime.combine(last + dt.timedelta(days=1), dt.time.min, TZ)
+
+
+def is_expired(event, now):
+    """结束边界为排他边界；恰好到下架时刻即已过期。"""
+    return expiry_at(event).timestamp() <= toronto_time(now).timestamp()
+
+
 def normalize_times(start, end):
     """返回 (start, end, all_day, notes)。处理全天活动、无结束时间等来源数据问题。"""
     notes = []
     if isinstance(start, dt.date) and not isinstance(start, dt.datetime):
         return start, (end if end and end >= start else start), True, notes
+    start = toronto_time(start)
+    end = toronto_time(end) if end is not None else None
     if start.time() == dt.time(0, 0) and (end is None or end.time() in (dt.time(0, 0), dt.time(23, 59), dt.time(23, 59, 59))):
         notes.append("来源时间是 00:00 起，按全天活动处理，只写日期")
         end_date = end.date() if end is not None and end.date() >= start.date() else start.date()
         if end is not None and end.time() == dt.time(0, 0) and end.date() > start.date():
             end_date = end.date() - dt.timedelta(days=1)
         return start.date(), end_date, True, notes
-    if end is not None and end <= start:
+    if end is not None and end.timestamp() <= start.timestamp():
         notes.append("来源结束时间 ≤ 开始时间，已省略 endDate")
         end = None
     return start, end, False, notes
@@ -87,7 +120,7 @@ def normalize_times(start, end):
 
 def local(value):
     """'2026-10-31T14:00:00' 这类不带偏移的本地时间 → 带多伦多时区的 datetime。"""
-    return dt.datetime.fromisoformat(value).replace(tzinfo=TZ)
+    return toronto_time(dt.datetime.fromisoformat(value))
 
 
 # ---------- 地址 ----------

@@ -1,7 +1,7 @@
 """页面模板：英文详情页（带 JSON-LD）、中文系列页、中文列表页，以及共用的 CSS/JS。"""
 import json
 
-from common import TOPICS, esc
+from common import TOPICS, esc, expiry_at
 
 WEEKDAY_ZH = "一二三四五六日"
 SITE_NAME_EN = "GTA Events"
@@ -61,7 +61,7 @@ def address_line(addr):
 def event_jsonld(e):
     data = {"@context": "https://schema.org", "@type": "Event", "name": e["name"],
             "startDate": e["start"].isoformat()}
-    if e["end"] and (e["all_day"] or e["end"] != e["start"]):
+    if e["end"] and (e["all_day"] or e["end"].timestamp() != e["start"].timestamp()):
         data["endDate"] = e["end"].isoformat()
     data["eventStatus"] = "https://schema.org/" + ("EventCancelled" if e["cancelled"] else "EventScheduled")
     data["eventAttendanceMode"] = "https://schema.org/OfflineEventAttendanceMode"
@@ -108,6 +108,8 @@ def shell(lang, title, body, root, head_extra="", description=""):
 
 def detail_page(e, root, generated):
     head = f'<link rel="canonical" href="{esc(e["page_url"])}">'
+    # 非 schema 元数据也覆盖地点不可靠、没有 JSON-LD 的详情页，供独立校验核对。
+    head += f'\n<meta name="gta-expires-at" content="{expiry_at(e).isoformat()}">'
     if not e["errors"]:
         ld = json.dumps(event_jsonld(e), ensure_ascii=False, indent=1).replace("</", "<\\/")
         head += f'\n<script type="application/ld+json">\n{ld}\n</script>'
@@ -179,7 +181,7 @@ def index_page(ctx):
     gaps = "".join(f"<li>{esc(g)}</li>" for g in ctx["gaps"])
     topic_chips = "".join(f'<button class="chip" type="button" data-topic="{i}" aria-pressed="false">{esc(t)}</button>'
                           for i, t in enumerate(TOPICS))
-    stale = (f'<p class="tag warn">市政府日历是 {ctx["city_export"]} 手动导出的，已超过 14 天，请重新导出。</p>'
+    stale = (f'<p class="tag warn">市政府日历本次未能更新，正在使用最近一次有效数据（{esc(ctx["city_last_success"])}）；可能缺少新增或变更的场次。</p>'
              if ctx.get("city_stale") else "")
     body = f"""<div class="wrap">
 <header><h1>{SITE_NAME_ZH}</h1>
@@ -287,25 +289,25 @@ APP_JS = r"""(function () {
   var SRC_DIR = D.sources.map(function (s) { return s.dir; });
   var WD = '一二三四五六日';
   var fmt = new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit'});
-  var today = fmt.format(new Date());
+  var today, now;
   function addDays(iso, n) { var d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
   function dow(iso) { return new Date(iso + 'T12:00:00Z').getUTCDay(); }
   function dayLabel(iso) { var d = new Date(iso + 'T12:00:00Z'); return (d.getUTCMonth() + 1) + '月' + d.getUTCDate() + '日 周' + WD[(d.getUTCDay() + 6) % 7]; }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); }
-  // 每条：[文件尾, 名称, 开始, 结束, 场馆序号, 主题位, 标记位, 来源序号, 系列序号]
+  // 每条：[文件尾, 名称, 开始, 最后日期, 场馆序号, 主题位, 标记位, 来源序号, 系列序号, 下架 Unix 秒]
   var ev = D.events.map(function (a) {
-    return {tail: a[0], name: a[1], start: a[2], end: a[3], place: D.places[a[4]], topics: a[5], flags: a[6], src: a[7], series: a[8],
+    return {tail: a[0], name: a[1], start: a[2], end: a[3], place: D.places[a[4]], topics: a[5], flags: a[6], src: a[7], series: a[8], expires: a[9] * 1000,
             date: a[2].slice(0, 10), text: (a[1] + ' ' + D.places[a[4]][0]).toLowerCase()};
-  }).filter(function (e) { return e.date >= today || (e.end && e.end.length === 10 && e.end >= today); });
+  });
   var state = {range: 'all', topic: '', city: '', source: '', free: false, dropin: false, chinese: false, q: '', shown: 100};
   function inRange(e) {
-    var r = state.range, d = e.date < today ? today : e.date;
+    var r = state.range, d = e.date < today ? today : e.date, last = e.end || e.date;
     if (r === 'all') return true;
-    if (r === 'today') return d === today;
-    if (r === 'tomorrow') return d === addDays(today, 1);
+    if (r === 'today') return e.date <= today && last >= today;
+    if (r === 'tomorrow') { var tomorrow = addDays(today, 1); return e.date <= tomorrow && last >= tomorrow; }
     if (r === 'weekend') {
       var w = dow(today), sat = addDays(today, w === 0 ? -1 : 6 - w), sun = addDays(sat, 1);
-      return (d >= sat && d <= sun) || (e.date <= sun && e.end && e.end.length === 10 && e.end >= sat);
+      return e.date <= sun && last >= sat;
     }
     return d <= addDays(today, +r - 1);
   }
@@ -338,7 +340,11 @@ APP_JS = r"""(function () {
   }
   var list = document.getElementById('list'), more = document.getElementById('more'), count = document.getElementById('count');
   function render() {
-    var hits = ev.filter(match), html = [], last = '';
+    now = Date.now();
+    today = fmt.format(new Date(now));
+    var active = ev.filter(function (e) { return e.expires > now; });
+    document.getElementById('total').textContent = active.length.toLocaleString();
+    var hits = active.filter(match), html = [], last = '';
     hits.slice(0, state.shown).forEach(function (e) {
       var d = e.date < today ? today : e.date;
       if (d !== last) { html.push('<h2 class="day">' + dayLabel(d) + (e.date < today ? '（进行中）' : '') + '</h2>'); last = d; }
@@ -381,5 +387,8 @@ APP_JS = r"""(function () {
   more.addEventListener('click', function () { state.shown += 100; render(); });
   syncControls();
   render();
+  // 已打开的页面也会刷新过期场次；从后台回来立即重查，避免等下次静态部署。
+  setInterval(render, 30000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) render(); });
 })();
 """

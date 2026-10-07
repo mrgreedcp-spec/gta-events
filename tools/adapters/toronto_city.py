@@ -1,7 +1,7 @@
 """多伦多市政府 Festivals & Events 日历（Toronto Open Data: festivals-events）。
 
-这个接口会拦截脚本（curl、无头浏览器一律 403），不能自动下载，只能在正常浏览器里导出。
-导出方法见 说明.md；导出文件放 data/city/YYYY-MM-DD.json，本模块读取日期最新的一份。
+由 city_fetch.py 自动下载公开接口；失败时使用最近一次有效快照并明确显示陈旧状态。
+历史的浏览器导出文件仍可读取，按实际 exported_at 时间选择。
 许可：Open Government Licence – Toronto。活动描述和图片由主办方提交，属于许可排除的第三方
 权利，所以只用主办方写的一句话简介（short_description）加链接，不引用图片。
 """
@@ -10,6 +10,7 @@ import json
 import re
 from pathlib import Path
 
+from city_fetch import aware, latest_snapshot
 from common import TZ, build_address, canonical_city, make_event, normalize_postal, normalize_times, slugify
 
 CREDIT = "Contains information licensed under the Open Government Licence – Toronto (City of Toronto Festivals & Events calendar)."
@@ -105,11 +106,8 @@ def runs(dates):
 
 
 def load(data_dir, today):
-    files = sorted(Path(data_dir, "city").glob("*.json"))
-    if not files:
-        return [], None
-    payload = json.loads(files[-1].read_text(encoding="utf-8"))
-    export_date = dt.date.fromisoformat(files[-1].stem[:10])
+    payload, _ = latest_snapshot(data_dir)
+    export_date = aware(payload["exported_at"]).astimezone(TZ).date()
     by_event, seen = {}, set()
     for occ in payload["occurrences"]:
         key = (occ["sid"], occ["start"], occ["location"])
@@ -121,6 +119,8 @@ def load(data_dir, today):
     events = []
     for sid, occs in by_event.items():
         e = payload["events"][sid]
+        if e.get("status") not in (None, "Approved"):
+            continue
         cats = e.get("categories") or []
         free, low, high = price_info(e)
         reg = {"Yes": "required", "No": "drop-in"}.get(e.get("reservations_required"))
@@ -145,8 +145,6 @@ def load(data_dir, today):
             for loc_text, dates in by_loc.items():
                 place, address, geo, notes, errors = parse_city_location(loc_text, e.get("locations") or [])
                 for run in runs(sorted(set(dates))):
-                    if run[-1] < today:
-                        continue
                     events.append(make_event(
                         **base, id=f"city-{sid[:12]}-{run[0].isoformat()}-run",
                         start=run[0], end=run[-1], all_day=True,
@@ -157,9 +155,8 @@ def load(data_dir, today):
             continue
         for o in occs:
             start = dt.datetime.fromisoformat(o["start"]).astimezone(TZ)
-            start, end, all_day, t_notes = normalize_times(start, None)
-            if (start if all_day else start.date()) < today:
-                continue
+            end = aware(o["end"]).astimezone(TZ) if o.get("end") else None
+            start, end, all_day, t_notes = normalize_times(start, end)
             place, address, geo, notes, errors = parse_city_location(o["location"], e.get("locations") or [])
             events.append(make_event(
                 **base, id=f"city-{sid[:12]}-{o['start'][:16]}-{slugify(o['location'] or '', 12)}",

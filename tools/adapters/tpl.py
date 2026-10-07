@@ -54,7 +54,9 @@ def branch_key(name):
 
 def load_branches(path):
     branches = {}
-    for row in csv.DictReader(open(path, encoding="utf-8-sig")):
+    with open(path, encoding="utf-8-sig") as source:
+        rows = list(csv.DictReader(source))
+    for row in rows:
         if row["PhysicalBranch"] != "1":
             continue
         # Address 例：'1515 Albion Road, Toronto, ON, M9V 1B2'、'Woodside Square Mall, 1571 Sandhurst Circle, Toronto, ON, M1V 1V2'
@@ -91,9 +93,6 @@ def load(data_dir, today):
         if r.get("Status") == "ENDED" or not r.get("StartTime"):
             continue
         start, end, all_day, notes = normalize_times(local(r["StartTime"]), local(r["EndTime"]) if r.get("EndTime") else None)
-        if (start if all_day else start.date()) < today:
-            continue
-
         location = r.get("LocationName") or "None"
         branch = branches.get(branch_key(location))
         errors = []

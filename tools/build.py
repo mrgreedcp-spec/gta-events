@@ -2,7 +2,7 @@
 """大多伦多活动汇总站生成器（多伦多 + 密西沙加）。
 
 数据源（各自一个 adapter，见 tools/adapters/）：
-  city    多伦多市政府节庆日历  data/city/YYYY-MM-DD.json（只能在浏览器里手动导出，见 说明.md）
+  city    多伦多市政府节庆日历  data/city/latest.json（--fetch 自动下载）
   tpl     多伦多公共图书馆      data/tpl/（--fetch 自动下载）
   vm      Visit Mississauga    data/ical/vm_YYYY-MM.ics（--fetch 自动下载）
   manual  手工收录              data/manual/events.json（每条注明核实日期和出处）
@@ -19,6 +19,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -29,8 +30,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render  # noqa: E402
+import city_fetch  # noqa: E402
 from adapters import ical, manual, toronto_city, tpl  # noqa: E402
-from common import TOPICS, TZ  # noqa: E402
+from common import TOPICS, TZ, expiry_at, is_expired, local  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -43,7 +45,7 @@ SOURCES = [  # 顺序 = 列表页来源编号；去重时靠前的优先保留
     {"key": "tpl", "dir": "tpl", "label": "多伦多公共图书馆"},
 ]
 SOURCE_NOTES = {
-    "city": "主办方提交、市政府审核；本站只用一句话简介，不转载图片。需要每周在浏览器里手动导出一次。",
+    "city": "主办方提交、市政府审核；本站只用一句话简介，不转载图片。每天自动更新；失败时保留最近一次有效数据并提示。",
     "manual": "官方日历里没有、手工核实后收录的活动，每条注明核实日期。",
     "vm": "密西沙加旅游局官方日历，每天自动更新。",
     "tpl": "108 个分馆的免费活动，每天自动更新；分馆临时关闭的场次标为地点待核实。",
@@ -196,9 +198,9 @@ def listing_rows(events, today, window_days):
         flags = (1 * bool(e["free"]) | 2 * (e["registration"] == "drop-in") | 4 * e["chinese"] | 8 * e["full"]
                  | 16 * e["cancelled"] | 32 * bool(e["errors"]) | 64 * virtual)
         start = day_of(e).isoformat() if e["all_day"] else f"{e['start']:%Y-%m-%d %H:%M}"
-        end = last_day(e).isoformat() if e["all_day"] and last_day(e) != day_of(e) else ""
+        end = last_day(e).isoformat() if last_day(e) != day_of(e) else ""
         rows.append([e["tail"], e["name"], start, end, place_index[place], topics, flags,
-                     src_index[e["source"]], series_index.get(sp, -1)])
+                     src_index[e["source"]], series_index.get(sp, -1), int(expiry_at(e).timestamp())])
     return {"places": places, "series": series_list, "events": rows}, window
 
 
@@ -206,17 +208,27 @@ def listing_rows(events, today, window_days):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--fetch", action="store_true", help="先下载图书馆和 Visit Mississauga 的最新数据")
+    ap.add_argument("--fetch", action="store_true", help="先下载市政府、图书馆和 Visit Mississauga 的最新数据")
     ap.add_argument("--base-url", default=PLACEHOLDER_BASE, help="网站上线后的根网址")
-    ap.add_argument("--today", help="按这一天生成（测试用，YYYY-MM-DD）")
+    clock_args = ap.add_mutually_exclusive_group()
+    clock_args.add_argument("--today", help="按这一天的多伦多午夜生成（测试用，YYYY-MM-DD）")
+    clock_args.add_argument("--now", help="按指定 ISO 时间生成（测试用；无偏移时按多伦多时间）")
     ap.add_argument("--window-days", type=int, default=60, help="列表页显示未来多少天（详情页不受限制）")
     ap.add_argument("--force", action="store_true", help="数量骤降也照样生成")
     args = ap.parse_args()
-    now = dt.datetime.now(TZ)
-    today = dt.date.fromisoformat(args.today) if args.today else now.date()
+    now = (local(args.now) if args.now else dt.datetime.combine(dt.date.fromisoformat(args.today), dt.time.min, TZ)
+           if args.today else dt.datetime.now(TZ)).replace(microsecond=0)
+    today = now.date()
     generated = now.strftime("%Y-%m-%d %H:%M %Z")
     if args.fetch:
+        city_payload, city_status = city_fetch.refresh(DATA, today, now)
         fetch(today)
+    else:
+        city_payload, _ = city_fetch.latest_snapshot(DATA)
+        last_success = city_fetch.aware(city_payload["exported_at"])
+        city_status = {"state": "stale" if (now - last_success).total_seconds() > 36 * 3600 else "cached",
+                       "last_success": city_payload["exported_at"], "rows": city_payload["row_count"],
+                       "events": len(city_payload["events"])}
 
     events, counts, city_export = [], {}, None
     for s in SOURCES:
@@ -229,11 +241,16 @@ def main():
     meta_path = SITE / "build_meta.json"
     if meta_path.exists() and not args.force:
         previous = json.loads(meta_path.read_text(encoding="utf-8")).get("counts", {})
+        # City uses same-date raw occurrence comparisons in city_fetch; older
+        # series can legitimately disappear from the API after their last day.
         drops = [f"{k}: {previous[k]} → {counts.get(k, 0)}" for k in previous
-                 if previous[k] >= 20 and counts.get(k, 0) < previous[k] * 0.5]
+                 if k != "city" and previous[k] >= 20 and counts.get(k, 0) < previous[k] * 0.5]
         if drops:
             raise SystemExit("数量比上次少一半以上，已中止（旧站点保留；确认无误可加 --force）：" + "；".join(drops))
 
+    expired_counts = {s["key"]: sum(e["source"] == s["key"] and is_expired(e, now) for e in events) for s in SOURCES}
+    # 先按场次下架，再去重和生成任何页面，避免已过期的来源盖过仍有效的重复项。
+    events = [e for e in events if not is_expired(e, now)]
     events, dedupe_log = dedupe(events)
     assign_paths(events, args.base_url)
     series = build_series(events)
@@ -264,14 +281,17 @@ def main():
     (out / "data" / "upcoming.js").write_text(
         "window.GTA=" + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + ";\n", encoding="utf-8")
 
-    city_stale = bool(city_export and (today - city_export).days > 14)
+    # Publish the last valid sanitized source snapshot for the next clean CI run.
+    (out / "data" / "city.json").write_text(json.dumps(city_payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    city_stale = city_status["state"] == "stale"
     ctx = {
         "generated": generated, "window_days": args.window_days, "window_count": len(window),
         "sources": [{"label": s["label"], "count": sum(e["source"] == s["key"] for e in events),
                      "marked": sum(e["source"] == s["key"] and not e["errors"] for e in events),
-                     "note": SOURCE_NOTES[s["key"]] + (f"（本次数据导出于 {city_export}）" if s["key"] == "city" and city_export else "")}
+                     "note": SOURCE_NOTES[s["key"]] + (f"（最近成功获取：{city_status['last_success']}）" if s["key"] == "city" and city_export else "")}
                     for s in SOURCES],
         "gaps": GAPS, "city_export": city_export, "city_stale": city_stale,
+        "city_last_success": city_status["last_success"],
         "credits": ["Contains information licensed under the Open Government Licence – Toronto.",
                     "密西沙加活动数据来自 Visit Mississauga 官方日历。手工收录的活动以主办方官网为准。"],
         "prerender": render.prerender_cards([e for e in window if day_of(e) <= today + dt.timedelta(days=1)][:60]),
@@ -286,8 +306,10 @@ def main():
         + "</urlset>\n", encoding="utf-8")
     (out / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {base}/sitemap.xml\n", encoding="utf-8")
     (out / "build_meta.json").write_text(json.dumps(
-        {"generated": generated, "today": today.isoformat(), "base_url": base, "counts": counts,
-         "pages": {"events": len(events), "series": len(series)}, "window": len(window)},
+        {"generated": generated, "revision": os.environ.get("GITHUB_SHA"), "today": today.isoformat(), "as_of": now.isoformat(), "base_url": base, "counts": counts,
+         "expired_counts": expired_counts,
+         "pages": {"events": len(events), "series": len(series)}, "window": len(window),
+         "source_status": {"city": city_status}},
         ensure_ascii=False, indent=1), encoding="utf-8")
 
     if SITE.exists():
@@ -299,10 +321,10 @@ def main():
         for msg in e["errors"][:1]:
             errors[(e["source"], msg)] = errors.get((e["source"], msg), 0) + 1
     log = [f"# 构建日志\n\n生成：{generated}；按 {today} 计算；列表窗口 {args.window_days} 天\n",
-           "## 各来源\n", "| 来源 | 读入 | 去重后 | 已加标记 |", "|---|---|---|---|"]
+           "## 各来源\n", "| 来源 | 读入 | 已过期 | 未过期且去重后 | 已加标记 |", "|---|---|---|---|---|"]
     for s in SOURCES:
         mine = [e for e in events if e["source"] == s["key"]]
-        log.append(f"| {s['label']} | {counts[s['key']]} | {len(mine)} | {sum(not e['errors'] for e in mine)} |")
+        log.append(f"| {s['label']} | {counts[s['key']]} | {expired_counts[s['key']]} | {len(mine)} | {sum(not e['errors'] for e in mine)} |")
     log += [f"\n详情页 {len(events)} 个，系列页 {len(series)} 个，列表窗口内 {len(window)} 场。\n",
             "## 未加标记的原因\n"] + [f"- {s}：{m}（{n} 条）" for (s, m), n in sorted(errors.items(), key=lambda x: -x[1])]
     log += ["\n## 跨来源去重\n"] + ([f"- {x}" for x in dedupe_log] or ["- 无"])

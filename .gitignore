@@ -11,3 +11,7 @@ data/ical/
 邮件草稿_市政府开放数据.md
 __pycache__/
 .DS_Store
+
+# 最新自动快照由成功的 Pages 部署保留，不每日提交原始数据
+data/city/latest.json
+data/city/*.tmp

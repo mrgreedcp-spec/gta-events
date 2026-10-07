@@ -4,6 +4,7 @@
 不复用 build.py 的数据。输出 校验报告.md（汇总）和 校验明细.csv（每页每条问题）。
 规则来源：https://developers.google.com/search/docs/appearance/structured-data/event
 """
+import argparse
 import csv
 import datetime as dt
 import html
@@ -12,9 +13,11 @@ import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
+TZ = ZoneInfo("America/Toronto")
 LD_RE = re.compile(r'<script type="application/ld\+json">\s*(.*?)\s*</script>', re.S)
 DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?[+-]\d{2}:\d{2}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -33,16 +36,42 @@ def visible_text(page):
 
 
 def parse_when(value):
-    if DATE_RE.match(value or ""):
-        return dt.date.fromisoformat(value)
-    if DATETIME_RE.match(value or ""):
-        return dt.datetime.fromisoformat(value)
+    try:
+        if DATE_RE.match(value or ""):
+            return dt.date.fromisoformat(value)
+        if DATETIME_RE.match(value or ""):
+            return dt.datetime.fromisoformat(value)
+    except ValueError:
+        pass
     return None
 
 
-def check_event_page(path, page, today):
+def page_expiry(page):
+    tag = re.search(r'<meta name="gta-expires-at" content="([^"]+)"', page)
+    value = parse_when(html.unescape(tag.group(1))) if tag else None
+    return value if isinstance(value, dt.datetime) else None
+
+
+def expected_expiry(start, end):
+    """从最终 JSON-LD 独立核对下架边界，不读取生成器的活动对象。"""
+    if isinstance(start, dt.datetime):
+        if isinstance(end, dt.datetime) and end.timestamp() > start.timestamp():
+            return end
+        day = start.astimezone(TZ).date()
+    else:
+        day = end if type(end) is dt.date and end >= start else start
+    return dt.datetime.combine(day + dt.timedelta(days=1), dt.time.min, TZ)
+
+
+def check_event_page(path, page, now):
     """返回 (结论, 错误列表, 提示列表, url)。结论：通过 / 通过（有提示）/ 失败 / 无标记。"""
     errors, warnings = [], []
+    today = now.astimezone(TZ).date()
+    expires = page_expiry(page)
+    if expires is None:
+        errors.append("缺有效的场次下架时间")
+    elif expires.timestamp() <= now.timestamp():
+        errors.append("详情页包含已过期场次")
     if '<meta charset="utf-8">' not in page:
         errors.append("缺 meta charset")
     if '<html lang="en">' not in page:
@@ -54,7 +83,7 @@ def check_event_page(path, page, today):
     if not blocks:
         if "Location to be confirmed" not in text:
             errors.append("没有标记，但页面上也没有'地点待核实'提示")
-        return "无标记", errors, warnings, canonical
+        return "失败" if errors else "无标记", errors, warnings, canonical
     if len(blocks) > 1:
         errors.append("一页里有多段 JSON-LD")
     try:
@@ -74,6 +103,7 @@ def check_event_page(path, page, today):
         start_day = start if isinstance(start, dt.date) and not isinstance(start, dt.datetime) else start.date()
         if start_day < today:
             warnings.append("startDate 早于构建日")
+    end = None
     if "endDate" in data:
         end = parse_when(data["endDate"])
         if end is None:
@@ -82,6 +112,12 @@ def check_event_page(path, page, today):
             errors.append("endDate 早于 startDate")
     else:
         warnings.append("缺 endDate（推荐）")
+    if start is not None:
+        expected = expected_expiry(start, end)
+        if expires is not None and expires.timestamp() != expected.timestamp():
+            errors.append("场次下架时间与 startDate/endDate 不符")
+        if expected.timestamp() <= now.timestamp() and "详情页包含已过期场次" not in errors:
+            errors.append("详情页包含已过期场次")
     loc = data.get("location") or {}
     addr = loc.get("address") or {}
     if loc.get("@type") != "Place" or addr.get("@type") != "PostalAddress":
@@ -136,15 +172,23 @@ def check_event_page(path, page, today):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--now", help="按指定 ISO 时间检查过期；默认使用 build_meta.json 的 as_of，支持复现")
+    args = ap.parse_args()
     meta = json.loads((SITE / "build_meta.json").read_text(encoding="utf-8"))
     today = dt.date.fromisoformat(meta["today"])
+    now = dt.datetime.fromisoformat(args.now or meta.get("as_of", today.isoformat() + "T00:00:00"))
+    now = now.replace(tzinfo=TZ) if now.tzinfo is None else now.astimezone(TZ)
     verdicts = defaultdict(Counter)
     issue_count, issue_example, rows, urls = Counter(), {}, [], Counter()
 
     event_files = sorted((SITE / "events").rglob("*.html"))
+    expirations = {}
     for path in event_files:
         source = path.relative_to(SITE / "events").parts[0]
-        verdict, errors, warnings, url = check_event_page(path, path.read_text(encoding="utf-8"), today)
+        page = path.read_text(encoding="utf-8")
+        verdict, errors, warnings, url = check_event_page(path, page, now)
+        expirations[str(path.relative_to(SITE))] = page_expiry(page)
         verdicts[source][verdict] += 1
         if url:
             urls[url] += 1
@@ -173,20 +217,41 @@ def main():
     missing = [u for u in sitemap if not (SITE / html.unescape(u)[len(base) + 1:]).exists()]
     site_checks.append(("sitemap 条数 = 列表页 + 详情页 + 系列页", len(sitemap) == expected, f"{len(sitemap):,} / {expected:,}"))
     site_checks.append(("sitemap 里的网址都有对应文件", not missing, f"{len(missing)} 个缺失" if missing else "全部存在"))
+    expected_urls = [f"{base}/{p.relative_to(SITE).as_posix()}" for p in event_files + series_files + [SITE / "index.html"]]
+    site_checks.append(("sitemap 恰好覆盖全部有效页面且无重复", Counter(map(html.unescape, sitemap)) == Counter(expected_urls), f"{len(expected_urls):,} 页"))
+
+    broken_series = []
+    for path in series_files:
+        for link in re.findall(r'href="([^"]*events/[^"]+)"', path.read_text(encoding="utf-8")):
+            target = (path.parent / html.unescape(link)).resolve()
+            if not target.is_relative_to(SITE.resolve()) or not target.is_file():
+                broken_series.append(link)
+    site_checks.append(("系列页只链接当前保留的场次", not broken_series, f"{len(broken_series)} 个失效" if broken_series else "全部存在"))
 
     raw = (SITE / "data" / "upcoming.js").read_text(encoding="utf-8")
     listing = json.loads(raw[len("window.GTA="):].rstrip().rstrip(";"))
     dirs = [s["dir"] for s in listing["sources"]]
-    broken = []
+    broken, expired_rows, mismatched_expiry = [], [], []
     for row in listing["events"]:
         date = row[2][:10]
         rel = f"events/{dirs[row[7]]}/{date[:7]}/{date}-{row[0]}.html"
         if not (SITE / rel).exists():
             broken.append(rel)
+        cutoff = row[9] if len(row) > 9 and isinstance(row[9], (int, float)) else None
+        if cutoff is None or cutoff <= now.timestamp():
+            expired_rows.append(rel)
+        expected = expirations.get(rel)
+        if expected is None or cutoff != expected.timestamp():
+            mismatched_expiry.append(rel)
     broken += [p for p in listing["series"] if not (SITE / p).exists()]
     site_checks.append(("列表数据里每条都能打开对应页面", not broken, f"{len(broken)} 个失效" if broken else f"{len(listing['events']):,} 条"))
+    site_checks.append(("列表数据没有已过期或缺下架时间的场次", not expired_rows, f"{len(expired_rows)} 个问题" if expired_rows else "全部有效"))
+    site_checks.append(("列表数据和详情页下架时间一致", not mismatched_expiry, f"{len(mismatched_expiry)} 个不一致" if mismatched_expiry else "全部一致"))
     in_window = len(listing["events"])
-    site_checks.append(("列表窗口内活动 ≥ 4,000 场", in_window >= 4000, f"{in_window:,} 场"))
+    # 活动自然过期可能令数量低于固定阈值；来源下载异常由构建前的原始数量闸门拦截。
+    site_checks.append(("页面及列表数量与构建记录一致",
+                        meta["pages"] == {"events": len(event_files), "series": len(series_files)} and meta["window"] == in_window,
+                        f"{len(event_files):,} 个详情页 / {len(series_files):,} 个系列页 / {in_window:,} 场"))
     for rel, limit in BUDGET.items():
         size = (SITE / rel).stat().st_size
         site_checks.append((f"{rel} ≤ {limit // 1000} KB", size <= limit, f"{size / 1000:,.0f} KB"))
@@ -194,7 +259,8 @@ def main():
     tpl = verdicts.get("tpl", Counter())
     tpl_marked = tpl["通过"] + tpl["通过（有提示）"] + tpl["失败"]
     tpl_ok = (tpl["通过"] + tpl["通过（有提示）"]) / tpl_marked if tpl_marked else 0
-    site_checks.append(("图书馆已加标记的详情页 0 错误比例 ≥ 95%", tpl_ok >= 0.95, f"{tpl_ok:.1%}"))
+    site_checks.append(("图书馆已加标记的详情页 0 错误比例 ≥ 95%", not tpl_marked or tpl_ok >= 0.95,
+                        f"{tpl_ok:.1%}" if tpl_marked else "无已加标记的图书馆场次"))
 
     kinds = ["通过", "通过（有提示）", "失败", "无标记"]
     src_rows = "\n".join(f"| {s} | " + " | ".join(f"{verdicts[s][k]:,}" for k in kinds) + f" | {sum(verdicts[s].values()):,} |"
@@ -204,7 +270,7 @@ def main():
     issue_rows = "\n".join(f"| {s} | {lvl} | {msg} | {n:,} | {issue_example[(s, lvl, msg)]} |" for (s, lvl, msg), n in top)
     report = f"""# 结构化标记校验报告
 
-校验时间：{dt.datetime.now():%Y-%m-%d %H:%M}；站点生成于 {meta['generated']}（按 {today} 计算）
+校验时间：{dt.datetime.now():%Y-%m-%d %H:%M}；站点生成于 {meta['generated']}（过期边界按 {now.isoformat()} 检查）
 规则来源：[Google Event 结构化数据文档](https://developers.google.com/search/docs/appearance/structured-data/event)
 这是本地规则检查，不等于 Google 官方认可；上线后应用 Rich Results Test 每个来源抽查几页。
 

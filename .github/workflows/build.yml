@@ -1,6 +1,6 @@
 # 每天多伦多时间早上 6 点左右重建并发布到 GitHub Pages。
-# 自动下载：图书馆 feed、分馆信息、Visit Mississauga 日历。
-# 市政府日历不能自动下载（接口拦截脚本），用仓库里最新的 data/city/*.json；每周手动导出后提交即可。
+# 自动下载：市政府节庆日历、图书馆 feed、分馆信息、Visit Mississauga 日历。
+# 市政府接口失败时显式提示陈旧，沿用上次成功部署的有效快照。
 name: build-site
 
 on:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["data/city/**", "data/manual/**", "static/**", "tools/**", ".github/workflows/**"]
+    paths: ["data/city/**", "data/manual/**", "static/**", "tools/**", "tests/**", ".github/workflows/**"]
 
 permissions:
   contents: read
@@ -28,6 +28,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
       - id: pages
         uses: actions/configure-pages@v5
       - name: Fetch previous build stats (for the drop guard)
@@ -35,6 +37,12 @@ jobs:
           mkdir -p site
           curl -fsSL "${{ steps.pages.outputs.base_url }}/build_meta.json" -o site/build_meta.json \
             || { echo "no previous deployment yet"; rm -f site/build_meta.json; }
+      - name: Restore last successful Toronto snapshot
+        run: |
+          mkdir -p data/city
+          curl -fsSL --retry 2 --max-time 90 "${{ steps.pages.outputs.base_url }}/data/city.json" -o data/city/latest.json.tmp \
+            && mv data/city/latest.json.tmp data/city/latest.json \
+            || { echo "No previous source cache; using repository fallback if refresh fails"; rm -f data/city/latest.json.tmp; }
       - name: Build
         run: python tools/build.py --fetch --base-url "${{ steps.pages.outputs.base_url }}"
       - name: Validate

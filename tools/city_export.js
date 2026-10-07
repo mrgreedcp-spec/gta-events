@@ -1,6 +1,7 @@
-// 多伦多市政府节庆日历导出脚本（每周一次）
+// 多伦多市政府节庆日历人工备用导出脚本
+// 日常自动更新请运行 python3 tools/build.py --fetch（无需浏览器）。
 //
-// 这个接口会拦截脚本类客户端，只能在正常浏览器里、在它自己的页面上运行：
+// 下面保留早期浏览器导出方式；当前官方接口可由 city_fetch.py 自动获取：
 // 1. 用 Chrome 打开 https://secure.toronto.ca/c3api_data/v2/DataAccess.svc/festivals_events/events?$top=1
 // 2. 按 Cmd+Option+J 打开控制台，把本文件全部内容粘进去，回车
 // 3. 等几十秒，浏览器会下载 YYYY-MM-DD.json；把它放进项目的 data/city/ 文件夹，再运行 build.py

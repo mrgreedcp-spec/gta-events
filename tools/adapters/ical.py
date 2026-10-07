@@ -72,9 +72,6 @@ def load(data_dir, today):
                 if isinstance(start, dt.date) and not isinstance(start, dt.datetime) and end is not None:
                     end = end - dt.timedelta(days=1)  # iCal DATE 型 DTEND 是"不含"的那天
                 start, end, all_day, notes = normalize_times(start, end)
-                start_day = start if all_day else start.date()
-                if start_day < today:
-                    continue
                 uid = props.get("UID", ({}, ""))[1]
                 dedupe = (uid, start.isoformat())
                 if dedupe in seen:
